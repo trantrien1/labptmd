@@ -38,12 +38,23 @@ imodule https://raw.githubusercontent.com/trantrien1/labptmd/main/mal-ai-model-a
 labtainer mal-ai-model-analysis
 ```
 
-Lần đầu Labtainer tải image khoảng 1.5–2 GB, mất vài phút. Khi lab chạy sẽ có 2 cửa sổ:
+Lần đầu Labtainer tải image từ Docker Hub: khoảng **1.5–2 GB tải về** (dạng nén), chiếm khoảng **4 GB ổ đĩa** sau khi giải nén. Mất vài phút tới vài chục phút tuỳ mạng. Các lần sau không tải lại.
 
-- **`ubuntu@analyst`**: terminal làm bài. User `ubuntu`, mật khẩu `ubuntu`.
+Khi lab chạy sẽ có 2 cửa sổ mới:
+
+- **`ubuntu@analyst`**: terminal làm bài, nằm **trong container**. User `ubuntu`, mật khẩu `ubuntu`.
 - **`C2-Server`**: log của mock C2 server. Request nào gửi tới `127.0.0.1:8899` cũng hiện ngay ở đây. Cửa sổ này chỉ để xem, không gõ lệnh vào.
 
-Cần thêm một terminal `ubuntu@analyst` (ví dụ để chạy tcpdump ở Nhiệm vụ 3) thì gõ lệnh này **trên máy ảo**:
+> **Hai loại terminal, đừng nhầm:**
+>
+> | Terminal | Nhận ra bằng | Gõ lệnh gì |
+> |---|---|---|
+> | Terminal **máy ảo** (bên ngoài container) | Cửa sổ bạn đã gõ `labtainer`, đang ở `~/labtainer/labtainer-student`, prompt **không** phải `ubuntu@analyst` | `labtainer`, `moreterm.py`, `checkwork`, `stoplab`, `labtainer -r` |
+> | Terminal **container** | Prompt `ubuntu@analyst:~$` | Mọi lệnh phân tích ở mục 5–8 |
+>
+> Gõ `checkwork` trong container sẽ báo `command not found`. Gõ lệnh phân tích ở máy ảo sẽ không thấy file của bài.
+
+Cần thêm một terminal `ubuntu@analyst` (ví dụ để chạy tcpdump ở Nhiệm vụ 3) thì gõ lệnh này ở **terminal máy ảo**:
 
 ```bash
 moreterm.py mal-ai-model-analysis analyst
@@ -152,6 +163,14 @@ saved_model_cli show --dir house_cls_v1.3.0 --tag_set serve --signature_def serv
 
 Thấy `PARSE_OK` và chữ ký model vẫn bình thường nghĩa là file bị sửa mà **vẫn hợp lệ**. Công cụ nạp model sẽ không báo lỗi gì.
 
+**Vì sao `file` báo `PDP-11 pure executable`?** Đây là nhận dạng nhầm, không phải dấu hiệu mã độc. Cả `saved_model.pb` của bản sạch v1.2.0 cũng bị báo như vậy. Lý do:
+
+- `file` đoán loại tệp dựa vào vài byte đầu (magic number). Protobuf không có magic number riêng nên `file` không nhận ra.
+- Trường đầu tiên của SavedModel là `saved_model_schema_version = 1`, được mã hoá thành 2 byte `08 01` (xem bằng `xxd -l 2 house_cls_v1.3.0/saved_model.pb`).
+- Đọc theo kiểu little-endian, `08 01` là số `0x0108` = `0410` hệ bát phân. Con số này trùng với magic của tệp thực thi PDP-11 (một máy tính từ thập niên 1970), nên `file` đoán thành PDP-11.
+
+Vì vậy, muốn biết file `.pb` còn hợp lệ hay không thì dựa vào `protoc --decode_raw` và `saved_model_cli`, không dựa vào `file`.
+
 ### C. So sánh từng byte → cột `t1_diff`
 
 ```bash
@@ -172,10 +191,15 @@ wc -l < diff_ranges.txt                          # số vùng
 - `offset = S - 1`
 - `độ dài = E - S + 1`
 
+Các lệnh dưới đây tự tính `OFF` và `LEN` từ dòng đầu của `diff_ranges.txt`, nên chép nguyên khối là chạy được:
+
 ```bash
-xxd -s <offset> -l 64 $CLEAN
-xxd -s <offset> -l 64 $NEW
-xxd -s <offset> -l 4 -p $NEW                     # 4 byte đầu của vùng, hex viết liền
+read S E < diff_ranges.txt                       # dòng đầu = vùng đầu tiên
+OFF=$((S - 1)); LEN=$((E - S + 1))
+echo "OFF=$OFF LEN=$LEN"                         # ghi 2 số này vào T1_DIFF_FIRST_OFFSET, T1_DIFF_FIRST_LEN
+xxd -s $OFF -l 64 $CLEAN
+xxd -s $OFF -l 64 $NEW
+xxd -s $OFF -l 4 -p $NEW                         # 4 byte đầu của vùng, hex viết liền
 ```
 
 Nếu `cmp` báo `EOF on ...` thì hai file dài khác nhau, và phần dài thêm cũng là dữ liệu lạ.
@@ -198,11 +222,14 @@ Nếu `cmp` báo `EOF on ...` thì hai file dài khác nhau, và phần dài th�
 
 ### A. Cắt vùng byte → cột `t2_extract`
 
+Khối này tính lại `OFF`, `LEN` từ `~/diff_ranges.txt` (tạo ở mục 5C), nên mở terminal mới vẫn chạy được. Hai số in ra phải trùng `T1_DIFF_FIRST_OFFSET` và `T1_DIFF_FIRST_LEN` bạn đã ghi.
+
 ```bash
 cd ~
 NEW=models/house_cls_v1.3.0/saved_model.pb
-OFF=<offset>        # = T1_DIFF_FIRST_OFFSET
-LEN=<độ_dài>        # = T1_DIFF_FIRST_LEN
+read S E < diff_ranges.txt
+OFF=$((S - 1)); LEN=$((E - S + 1))
+echo "OFF=$OFF LEN=$LEN"
 dd if=$NEW of=region1.bin bs=4096 skip=$OFF count=$LEN iflag=skip_bytes,count_bytes status=none
 ls -l region1.bin          # kích thước phải đúng bằng LEN
 sha256sum region1.bin
@@ -306,14 +333,37 @@ grep 'sa_family=AF_INET' strace_new.log
 
 So dòng `RESULT` của hai lần chạy, và để ý dòng in thêm **trước** `RESULT` ở mô hình nghi vấn. Lúc chạy mô hình nghi vấn, cửa sổ `C2-Server` sẽ hiện thêm một dòng `GET`.
 
+**Đọc `execve` trong `strace_new.log`:** khi chương trình gọi một lệnh bằng tên (ví dụ `curl`), hệ thống thử lần lượt từng thư mục trong `PATH`. Vì vậy cùng một lệnh có thể hiện nhiều dòng `execve`. Ví dụ (số PID và thư mục trên máy bạn có thể khác):
+
+```
+1234  execve("/usr/local/sbin/curl", ["curl", "-s", ...], ...) = -1 ENOENT (No such file or directory)
+1234  execve("/usr/local/bin/curl", ["curl", "-s", ...], ...) = -1 ENOENT (No such file or directory)
+1234  execve("/usr/bin/curl", ["curl", "-s", ...], ...) = 0
+```
+
+- Dòng kết thúc bằng `= -1 ENOENT` là lần thử ở thư mục không có tệp đó. Lệnh **không** chạy, bỏ qua.
+- Dòng kết thúc bằng `= 0` là lần lệnh **thực sự chạy**. Lấy tên công cụ (`T3_CHILD_TOOL`) từ dòng này.
+
+Bỏ các lần thử thất bại, chỉ giữ lần chạy thật:
+
+```bash
+grep execve strace_new.log | grep -v python3 | grep -v ENOENT
+```
+
 ### B. Bắt gói tin bằng tcpdump → cột `t3_behavior`
 
 1. Mở thêm terminal bằng `moreterm.py mal-ai-model-analysis analyst` (gõ trên máy ảo). Trong terminal mới chạy lệnh sau, mật khẩu sudo là `ubuntu`:
    ```bash
    sudo tcpdump -i lo -nn -w ~/capture_new.pcap
    ```
-2. Quay lại terminal làm bài, chạy lại mô hình nghi vấn với `house_01.jpg` (không cần strace). Đợi chạy xong rồi bấm `Ctrl+C` ở terminal tcpdump.
-3. Đọc các request HTTP:
+2. Quay lại terminal làm bài, chạy lại mô hình nghi vấn với `house_01.jpg` (không cần strace). Đợi chạy xong rồi bấm `Ctrl+C` ở terminal tcpdump. tcpdump sẽ in dòng `N packets captured`, với N phải lớn hơn 0.
+3. Kiểm tra file pcap có dữ liệu trước khi đọc:
+   ```bash
+   ls -l ~/capture_new.pcap                                  # dung lượng phải > 0
+   tcpdump -nn -r ~/capture_new.pcap 2>/dev/null | wc -l     # số gói, phải > 0
+   ```
+   File chỉ dài **24 byte** (chỉ có phần header) hoặc đếm ra 0 gói nghĩa là chưa bắt được gì: có thể bạn bấm `Ctrl+C` trước khi model chạy xong, hoặc đã chạy model ở terminal khác lúc tcpdump chưa bật. Làm lại bước 1–2.
+4. Đọc các request HTTP:
    ```bash
    tcpdump -nn -A -r ~/capture_new.pcap 2>/dev/null | grep -E 'GET |POST |Host:|User-Agent:'
    ```
@@ -323,7 +373,7 @@ So dòng `RESULT` của hai lần chạy, và để ý dòng in thêm **trước
 | `T3_PRED_CLEAN` | Loại nhà mô hình sạch dự đoán cho `house_01.jpg` |
 | `T3_PRED_NEW` | Loại nhà mô hình nghi vấn dự đoán cho `house_01.jpg` |
 | `T3_MESSAGE` | Nguyên văn dòng thông báo in ra khi chạy mô hình nghi vấn (so với `T2_MESSAGE`) |
-| `T3_CHILD_TOOL` | Công cụ tải tệp xuất hiện trong `execve` của `strace_new.log` |
+| `T3_CHILD_TOOL` | Công cụ tải tệp trong dòng `execve` **thành công** (`= 0`) của `strace_new.log` |
 | `T3_CONNECT_ADDR` | IP:cổng trong dòng `connect` AF_INET của `strace_new.log`, dạng defang |
 | `T3_HTTP_USER_AGENT` | Giá trị `User-Agent` trong request bắt được |
 
@@ -396,12 +446,16 @@ Xem lại bài trong container:
 cat ~/result.txt
 ```
 
-Hai lệnh sau gõ trên **terminal của máy ảo** (chỗ đã gõ `labtainer`), không gõ trong container:
+Hai lệnh `checkwork` và `stoplab` gõ ở **terminal máy ảo, bên ngoài container**: cửa sổ bạn đã gõ `labtainer` lúc đầu (xem bảng "Hai loại terminal" ở mục 2). **Không** gõ trong `ubuntu@analyst`, ở đó sẽ báo `command not found`.
 
 ```bash
+# terminal MÁY ẢO, không phải ubuntu@analyst
+cd ~/labtainer/labtainer-student
 checkwork mal-ai-model-analysis      # xem cột nào Y, cột nào N (nếu giảng viên cho phép)
 stoplab mal-ai-model-analysis        # kết thúc lab và tạo file zip để nộp
 ```
+
+Lỡ đóng terminal máy ảo thì mở một terminal mới trên máy ảo (không phải `moreterm.py`), `cd ~/labtainer/labtainer-student` rồi gõ lệnh như trên.
 
 `checkwork` chạy được nhiều lần, lab vẫn tiếp tục chạy. Cột nào N thì tra bảng ở mục 3 để biết cần xem lại trường nào.
 
